@@ -238,6 +238,76 @@ public class ApiCompatibilityTest {
   }
 
   @Test
+  public void should_accept_graphql_multipart_requests() {
+    String token = register("multipart");
+
+    multipart(
+            "form-data",
+            part("operations", "{\"query\": \"{ me { username } }\"}"),
+            part("map", "{}"))
+        .header("Authorization", "Token " + token)
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .contentType(ContentType.JSON)
+        .body("data.me.username", equalTo("multipart"));
+    multipart("mixed", part("operations", "{\"query\": \"{ tags }\"}"), part("map", "{}"))
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .body("data.tags", notNullValue());
+    String file = "Content-Disposition: form-data; name=\"0\"; filename=\"a.txt\"\r\n\r\nhello";
+    String upload =
+        "{\"query\": \"mutation($f: Upload) { x(f: $f) }\", \"variables\": {\"f\": null}}";
+    multipart(
+            "form-data",
+            part("operations", upload),
+            part("map", "{\"0\": [\"variables.f\"]}"),
+            file)
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .body("errors", notNullValue());
+    multipart("form-data", part("operations", upload), part("map", "{\"0\": [\"query\"]}"), file)
+        .post("/graphql")
+        .then()
+        .statusCode(500);
+    assertEquals(
+        "Invalid GraphQL request - no request body was provided",
+        multipart("form-data", part("query", "{ tags }"))
+            .post("/graphql")
+            .then()
+            .statusCode(400)
+            .extract()
+            .asString());
+    assertEquals(
+        "Invalid GraphQL request - operationName must be a String",
+        api()
+            .body("{\"query\": \"{ tags }\", \"operationName\": 1}")
+            .post("/graphql")
+            .then()
+            .statusCode(400)
+            .extract()
+            .asString());
+  }
+
+  private static String part(String name, String value) {
+    return "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value;
+  }
+
+  private RequestSpecification multipart(String subtype, String... parts) {
+    StringBuilder body = new StringBuilder();
+    for (String part : parts) {
+      body.append("--boundary\r\n").append(part).append("\r\n");
+    }
+    body.append("--boundary--\r\n");
+    return given()
+        .port(port)
+        .contentType("multipart/" + subtype + "; boundary=boundary")
+        .body(body.toString().getBytes(StandardCharsets.UTF_8));
+  }
+
+  @Test
   public void should_keep_error_timestamp_format() {
     api()
         .get("/articles/no-such-article")

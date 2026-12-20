@@ -14,6 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import org.springframework.boot.graphql.autoconfigure.GraphQlProperties;
 import org.springframework.context.annotation.Bean;
@@ -26,11 +27,14 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.multipart.MultipartHttpServletRequest;
 import org.springframework.web.servlet.function.RequestPredicates;
 import org.springframework.web.servlet.function.RouterFunction;
 import org.springframework.web.servlet.function.RouterFunctions;
 import org.springframework.web.servlet.function.ServerRequest;
 import org.springframework.web.servlet.function.ServerResponse;
+import org.springframework.web.util.WebUtils;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.type.TypeReference;
@@ -52,6 +56,9 @@ public class GraphQlHttpConfiguration {
 
   private static final TypeReference<Map<String, Object>> REQUEST = new TypeReference<>() {};
 
+  private static final TypeReference<Map<String, List<String>>> FILE_MAPPINGS =
+      new TypeReference<>() {};
+
   @Bean
   public GraphQlHttpHandler graphQlHttpHandler(WebGraphQlHandler webGraphQlHandler) {
     return new GraphQlHttpHandler(webGraphQlHandler, new JacksonJsonHttpMessageConverter(JSON));
@@ -60,24 +67,17 @@ public class GraphQlHttpConfiguration {
   // Spring for GraphQL answers 415 unless the request is application/json. DGS 4.9 read any POST:
   // a Content-Type containing "application/graphql" meant the body is the query itself, anything
   // else (such as text/plain from a browser fetch without headers) was parsed as JSON, and a body
-  // it could not parse got 400 with an "Invalid query - ..." message. This route, ahead of Spring
-  // Boot's, does the same and hands the request on as JSON. Multipart requests are left to Boot.
+  // it could not parse got 400 with an "Invalid query - ..." message. Without a body (multipart
+  // requests, whose stream the multipart parsing has consumed) it took the request as a GraphQL
+  // multipart request from the "operations" and "map" parameters. This route, ahead of Spring
+  // Boot's, does the same and hands the request on as JSON.
   @Bean
   @Order(Ordered.HIGHEST_PRECEDENCE)
   public RouterFunction<ServerResponse> dgsCompatibleGraphQlRoute(
       GraphQlHttpHandler graphQlHttpHandler, GraphQlProperties properties) {
     return RouterFunctions.route(
-        RequestPredicates.POST(properties.getHttp().getPath())
-            .and(request -> !isMultipart(request)),
+        RequestPredicates.POST(properties.getHttp().getPath()),
         request -> handle(request, graphQlHttpHandler));
-  }
-
-  private static boolean isMultipart(ServerRequest request) {
-    return request
-        .headers()
-        .contentType()
-        .map(MediaType.MULTIPART_FORM_DATA::isCompatibleWith)
-        .orElse(false);
   }
 
   private static ServerResponse handle(ServerRequest request, GraphQlHttpHandler handler)
@@ -89,22 +89,37 @@ public class GraphQlHttpConfiguration {
       return ServerResponse.status(HttpStatus.NOT_ACCEPTABLE).build();
     }
     String body = request.body(String.class);
-    if (body == null || body.isEmpty()) {
-      return invalid("Invalid GraphQL request - no request body was provided");
-    }
-    String contentType = request.headers().firstHeader(HttpHeaders.CONTENT_TYPE);
     String json;
-    if (contentType != null && contentType.contains("application/graphql")) {
-      json = JSON.writeValueAsString(Map.of("query", body));
-    } else {
-      try {
-        JSON.readValue(body, REQUEST);
-      } catch (MismatchedInputException e) {
-        return invalid("Invalid query - No content to map to input.");
-      } catch (JacksonException e) {
-        return invalid("Invalid query - " + e.getMessage() + ".");
+    Map<String, Object> graphQlRequest;
+    if (body != null && !body.isEmpty()) {
+      String contentType = request.headers().firstHeader(HttpHeaders.CONTENT_TYPE);
+      if (contentType != null && contentType.contains("application/graphql")) {
+        graphQlRequest = Map.of("query", body);
+        json = JSON.writeValueAsString(graphQlRequest);
+      } else {
+        try {
+          graphQlRequest = JSON.readValue(body, REQUEST);
+        } catch (MismatchedInputException e) {
+          return invalid("Invalid query - No content to map to input.");
+        } catch (JacksonException e) {
+          return invalid("Invalid query - " + e.getMessage() + ".");
+        }
+        json = body;
       }
-      json = body;
+    } else {
+      Optional<String> operations = request.param("operations");
+      Optional<String> map = request.param("map");
+      if (operations.isEmpty() || map.isEmpty()) {
+        return invalid("Invalid GraphQL request - no request body was provided");
+      }
+      // Like DGS, unreadable "operations" or "map" values and bad file mappings fail with 500.
+      graphQlRequest = JSON.readValue(operations.get(), REQUEST);
+      checkFileMappings(request, graphQlRequest, map.get());
+      json = operations.get();
+    }
+    Object operationName = graphQlRequest == null ? null : graphQlRequest.get("operationName");
+    if (operationName != null && !(operationName instanceof String)) {
+      return invalid("Invalid GraphQL request - operationName must be a String");
     }
     // GraphQlHttpHandler reads the servlet request itself, so the JSON goes in a wrapper.
     HttpServletRequest servletRequest =
@@ -203,6 +218,63 @@ public class GraphQlHttpConfiguration {
     @Override
     public BufferedReader getReader() {
       return new BufferedReader(new InputStreamReader(getInputStream(), StandardCharsets.UTF_8));
+    }
+  }
+
+  // DGS put each uploaded file into the variables at the paths "map" names, rejecting paths that
+  // do not lead to an empty spot in the variables. The schema has no Upload type, so no operation
+  // can use a file; the paths are checked the same way and the variables are passed on as sent.
+  private static void checkFileMappings(
+      ServerRequest request, Map<String, Object> graphQlRequest, String map) {
+    Object variables = graphQlRequest.get("variables");
+    Object extensions = graphQlRequest.get("extensions");
+    if ((variables != null && !(variables instanceof Map))
+        || (extensions != null && !(extensions instanceof Map))) {
+      throw new IllegalStateException("variables and extensions must be objects");
+    }
+    Map<String, List<String>> fileMappings = JSON.readValue(map, FILE_MAPPINGS);
+    MultipartHttpServletRequest multipart =
+        WebUtils.getNativeRequest(request.servletRequest(), MultipartHttpServletRequest.class);
+    Map<String, MultipartFile> files = multipart == null ? Map.of() : multipart.getFileMap();
+    Object root = variables == null ? Map.of() : variables;
+    fileMappings.forEach(
+        (name, paths) -> {
+          MultipartFile file = files.get(name);
+          if (file != null) {
+            paths.forEach(path -> mapFile(path, root, file));
+          }
+        });
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void mapFile(String path, Object variables, MultipartFile file) {
+    String[] segments = path.split("\\.");
+    if (segments.length < 2) {
+      throw new IllegalStateException("object-path in map must have at least two segments");
+    }
+    if (!"variables".equals(segments[0])) {
+      throw new IllegalStateException("can only map into variables");
+    }
+    Object location = variables;
+    for (int i = 1; i < segments.length; i++) {
+      String segment = segments[i];
+      boolean last = i == segments.length - 1;
+      Object previous;
+      if (location instanceof Map) {
+        Map<String, Object> object = (Map<String, Object>) location;
+        previous = last ? object.put(segment, file) : object.get(segment);
+      } else {
+        List<Object> array = (List<Object>) location;
+        int index = Integer.parseInt(segment);
+        previous = last ? array.set(index, file) : array.get(index);
+      }
+      if (last && previous != null) {
+        throw new IllegalStateException("expected null value when mapping " + path);
+      }
+      if (!last && previous == null) {
+        throw new IllegalStateException("found null intermediate value when trying to map " + path);
+      }
+      location = previous;
     }
   }
 
