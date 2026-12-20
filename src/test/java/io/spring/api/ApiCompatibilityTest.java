@@ -5,6 +5,7 @@ import static org.hamcrest.Matchers.emptyString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.restassured.http.ContentType;
 import io.restassured.specification.RequestSpecification;
@@ -12,14 +13,17 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Runs the whole app on a real port and checks the HTTP behaviour that Spring Boot 4 changed by
@@ -120,6 +124,64 @@ public class ApiCompatibilityTest {
         .statusCode(200)
         .body("errors", nullValue())
         .body("data.tags", notNullValue());
+  }
+
+  @Test
+  public void should_keep_json_key_order() {
+    String token = register("key-order");
+    String slug = createArticle(token, "Key order");
+
+    String user =
+        api()
+            .body(Map.of("user", Map.of("email", "key-order@example.com", "password", "password")))
+            .post("/users/login")
+            .then()
+            .statusCode(200)
+            .extract()
+            .asString();
+    assertEquals(Arrays.asList("email", "username", "bio", "image", "token"), keys(user, "/user"));
+
+    String article = api().get("/articles/{slug}", slug).then().extract().asString();
+    assertEquals(
+        Arrays.asList(
+            "id",
+            "slug",
+            "title",
+            "description",
+            "body",
+            "favorited",
+            "favoritesCount",
+            "createdAt",
+            "updatedAt",
+            "tagList",
+            "cursor",
+            "author"),
+        keys(article, "/article"));
+    assertEquals(
+        Arrays.asList("username", "bio", "image", "following"), keys(article, "/article/author"));
+
+    String comment =
+        api()
+            .header("Authorization", "Token " + token)
+            .body(Map.of("comment", Map.of("body", "a comment")))
+            .post("/articles/{slug}/comments", slug)
+            .then()
+            .statusCode(201)
+            .extract()
+            .asString();
+    assertEquals(
+        Arrays.asList("id", "body", "createdAt", "updatedAt", "cursor", "author"),
+        keys(comment, "/comment"));
+
+    String profile = api().get("/profiles/key-order").then().extract().asString();
+    assertEquals(Arrays.asList("username", "bio", "image", "following"), keys(profile, "/profile"));
+
+    String articles = api().get("/articles").then().extract().asString();
+    assertEquals(Arrays.asList("articles", "articlesCount"), keys(articles, ""));
+  }
+
+  private static List<String> keys(String json, String pointer) {
+    return new ArrayList<>(JsonMapper.builder().build().readTree(json).at(pointer).propertyNames());
   }
 
   private RequestSpecification api() {
