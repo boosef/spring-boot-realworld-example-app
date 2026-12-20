@@ -267,7 +267,8 @@ public class ApiCompatibilityTest {
         .post("/graphql")
         .then()
         .statusCode(200)
-        .body("errors", notNullValue());
+        .body(
+            "errors[0].message", equalTo("Validation error (UnknownType) : Unknown type 'Upload'"));
     multipart("form-data", part("operations", upload), part("map", "{\"0\": [\"query\"]}"), file)
         .post("/graphql")
         .then()
@@ -289,6 +290,71 @@ public class ApiCompatibilityTest {
             .statusCode(400)
             .extract()
             .asString());
+  }
+
+  @Test
+  public void should_drop_null_tags_in_graphql_input_like_before() {
+    String token = register("null-tags");
+
+    api()
+        .header("Authorization", "Token " + token)
+        .body(
+            Map.of(
+                "query",
+                "mutation { createArticle(input: {title: \"Null tags\", description: \"d\","
+                    + " body: \"b\", tagList: [\"kept\", null]}) { article { tagList } } }"))
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .body("errors", nullValue())
+        .body("data.createArticle.article.tagList", equalTo(List.of("kept")));
+  }
+
+  @Test
+  public void should_reject_files_for_typed_graphql_variables() {
+    String token = register("file-variable");
+    String file = "Content-Disposition: form-data; name=\"0\"; filename=\"a.txt\"\r\n\r\nhello";
+    String create =
+        "{\"query\": \"mutation($i: CreateArticleInput!) { createArticle(input: $i) { article {"
+            + " title } } }\", \"variables\": {\"i\": {\"title\": \"File tag\", \"description\":"
+            + " \"d\", \"body\": \"b\", \"tagList\": [null]}}}";
+
+    String body =
+        multipart(
+                "form-data",
+                part("operations", create),
+                part("map", "{\"0\": [\"variables.i.tagList.0\"]}"),
+                file)
+            .header("Authorization", "Token " + token)
+            .post("/graphql")
+            .then()
+            .statusCode(200)
+            .contentType(ContentType.JSON)
+            .body("data", nullValue())
+            .body("errors[0].extensions.classification", equalTo("ValidationError"))
+            .body(
+                "errors[0].message",
+                equalTo(
+                    "Validation error (VariableTypeMismatch) : Variable 'i' of type"
+                        + " 'CreateArticleInput!' cannot take an uploaded file"))
+            .extract()
+            .asString();
+    assertTrue(!body.contains("SQL"), body);
+    api().get("/articles/file-tag").then().statusCode(404);
+
+    String unused =
+        "{\"query\": \"query($t: String) { articles(first: 1, withTag: $t) { edges { node {"
+            + " slug } } } }\", \"variables\": {\"t\": null, \"x\": null}}";
+    multipart(
+            "form-data",
+            part("operations", unused),
+            part("map", "{\"0\": [\"variables.x\"]}"),
+            file)
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .body("errors", nullValue())
+        .body("data.articles.edges", notNullValue());
   }
 
   private static String part(String name, String value) {

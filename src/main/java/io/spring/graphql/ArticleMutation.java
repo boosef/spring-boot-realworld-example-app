@@ -22,6 +22,9 @@ import io.spring.graphql.types.CreateArticleInput;
 import io.spring.graphql.types.DeletionStatus;
 import io.spring.graphql.types.UpdateArticleInput;
 import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.stream.Collectors;
 import lombok.AllArgsConstructor;
 
 @DgsComponent
@@ -41,13 +44,22 @@ public class ArticleMutation {
             .title(input.getTitle())
             .description(input.getDescription())
             .body(input.getBody())
-            .tagList(input.getTagList() == null ? Collections.emptyList() : input.getTagList())
+            .tagList(tags(input.getTagList()))
             .build();
     Article article = articleCommandService.createArticle(newArticleParam, user);
     return DataFetcherResult.<ArticlePayload>newResult()
         .data(ArticlePayload.newBuilder().build())
         .localContext(article)
         .build();
+  }
+
+  // DGS 4.9 dropped null elements from lists in input objects, so tagList: [null] created an
+  // article without that tag. DGS 12 passes the null on, and it would fail the tags.name NOT NULL
+  // constraint.
+  private static List<String> tags(List<String> tagList) {
+    return tagList == null
+        ? Collections.emptyList()
+        : tagList.stream().filter(Objects::nonNull).collect(Collectors.toList());
   }
 
   @DgsMutation(field = MUTATION.UpdateArticle)

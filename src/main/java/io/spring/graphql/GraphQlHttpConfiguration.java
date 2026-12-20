@@ -1,5 +1,14 @@
 package io.spring.graphql;
 
+import graphql.language.AstPrinter;
+import graphql.language.Document;
+import graphql.language.OperationDefinition;
+import graphql.language.VariableDefinition;
+import graphql.parser.InvalidSyntaxException;
+import graphql.parser.Parser;
+import graphql.schema.idl.TypeUtil;
+import graphql.validation.ValidationError;
+import graphql.validation.ValidationErrorType;
 import jakarta.servlet.ReadListener;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
@@ -91,6 +100,7 @@ public class GraphQlHttpConfiguration {
     String body = request.body(String.class);
     String json;
     Map<String, Object> graphQlRequest;
+    Set<String> fileVariables = Set.of();
     if (body != null && !body.isEmpty()) {
       String contentType = request.headers().firstHeader(HttpHeaders.CONTENT_TYPE);
       if (contentType != null && contentType.contains("application/graphql")) {
@@ -114,12 +124,18 @@ public class GraphQlHttpConfiguration {
       }
       // Like DGS, unreadable "operations" or "map" values and bad file mappings fail with 500.
       graphQlRequest = JSON.readValue(operations.get(), REQUEST);
-      checkFileMappings(request, graphQlRequest, map.get());
+      fileVariables = checkFileMappings(request, graphQlRequest, map.get());
       json = operations.get();
     }
     Object operationName = graphQlRequest == null ? null : graphQlRequest.get("operationName");
     if (operationName != null && !(operationName instanceof String)) {
       return invalid("Invalid GraphQL request - operationName must be a String");
+    }
+    ValidationError fileError = fileOnTypedVariable(graphQlRequest, fileVariables);
+    if (fileError != null) {
+      return ServerResponse.ok()
+          .contentType(MediaType.APPLICATION_JSON)
+          .body(JSON.writeValueAsString(Map.of("errors", List.of(fileError.toSpecification()))));
     }
     // GraphQlHttpHandler reads the servlet request itself, so the JSON goes in a wrapper.
     HttpServletRequest servletRequest =
@@ -224,7 +240,8 @@ public class GraphQlHttpConfiguration {
   // DGS put each uploaded file into the variables at the paths "map" names, rejecting paths that
   // do not lead to an empty spot in the variables. The schema has no Upload type, so no operation
   // can use a file; the paths are checked the same way and the variables are passed on as sent.
-  private static void checkFileMappings(
+  // Returns the names of the variables that received a file.
+  private static Set<String> checkFileMappings(
       ServerRequest request, Map<String, Object> graphQlRequest, String map) {
     Object variables = graphQlRequest.get("variables");
     Object extensions = graphQlRequest.get("extensions");
@@ -237,17 +254,60 @@ public class GraphQlHttpConfiguration {
         WebUtils.getNativeRequest(request.servletRequest(), MultipartHttpServletRequest.class);
     Map<String, MultipartFile> files = multipart == null ? Map.of() : multipart.getFileMap();
     Object root = variables == null ? Map.of() : variables;
+    Set<String> fileVariables = new LinkedHashSet<>();
     fileMappings.forEach(
         (name, paths) -> {
           MultipartFile file = files.get(name);
           if (file != null) {
-            paths.forEach(path -> mapFile(path, root, file));
+            paths.forEach(path -> fileVariables.add(mapFile(path, root, file)));
           }
         });
+    return fileVariables;
+  }
+
+  // DGS 4.9 handed the file object itself to the query, where a String variable got its Java
+  // toString() text. Here a file sent for a variable the operation declares with a type other
+  // than Upload is a validation error. Undeclared variables are ignored, as before, and Upload
+  // variables fail validation because the schema has no such type.
+  private static ValidationError fileOnTypedVariable(
+      Map<String, Object> graphQlRequest, Set<String> fileVariables) {
+    if (fileVariables.isEmpty() || !(graphQlRequest.get("query") instanceof String query)) {
+      return null;
+    }
+    Document document;
+    try {
+      document = Parser.parse(query);
+    } catch (InvalidSyntaxException e) {
+      return null;
+    }
+    Object operationName = graphQlRequest.get("operationName");
+    List<OperationDefinition> operations =
+        document.getDefinitionsOfType(OperationDefinition.class).stream()
+            .filter(operation -> operationName == null || operationName.equals(operation.getName()))
+            .toList();
+    if (operations.size() != 1) {
+      return null;
+    }
+    for (VariableDefinition variable : operations.get(0).getVariableDefinitions()) {
+      if (fileVariables.contains(variable.getName())
+          && !"Upload".equals(TypeUtil.unwrapAll(variable.getType()).getName())) {
+        return ValidationError.newValidationError()
+            .validationErrorType(ValidationErrorType.VariableTypeMismatch)
+            .sourceLocation(variable.getSourceLocation())
+            .description(
+                "Validation error (VariableTypeMismatch) : Variable '"
+                    + variable.getName()
+                    + "' of type '"
+                    + AstPrinter.printAst(variable.getType())
+                    + "' cannot take an uploaded file")
+            .build();
+      }
+    }
+    return null;
   }
 
   @SuppressWarnings("unchecked")
-  private static void mapFile(String path, Object variables, MultipartFile file) {
+  private static String mapFile(String path, Object variables, MultipartFile file) {
     String[] segments = path.split("\\.");
     if (segments.length < 2) {
       throw new IllegalStateException("object-path in map must have at least two segments");
@@ -276,6 +336,7 @@ public class GraphQlHttpConfiguration {
       }
       location = previous;
     }
+    return segments[1];
   }
 
   private static ServerResponse invalid(String message) {
