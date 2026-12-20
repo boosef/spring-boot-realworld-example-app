@@ -3,6 +3,8 @@ package io.spring.api;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.emptyString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 import io.restassured.http.ContentType;
 import io.restassured.specification.RequestSpecification;
@@ -107,6 +109,17 @@ public class ApiCompatibilityTest {
         .body("status", equalTo(404))
         .body("error", equalTo("Not Found"))
         .body("path", equalTo("/no-such-path"));
+  }
+
+  @Test
+  public void should_accept_graphql_requests_without_root_wrapper() {
+    api()
+        .body(Map.of("query", "query { tags }"))
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .body("errors", nullValue())
+        .body("data.tags", notNullValue());
   }
 
   private RequestSpecification api() {
