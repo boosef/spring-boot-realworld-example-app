@@ -3,14 +3,17 @@ package io.spring.api;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.emptyString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.restassured.http.ContentType;
 import io.restassured.specification.RequestSpecification;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -123,6 +126,144 @@ public class ApiCompatibilityTest {
         .then()
         .statusCode(200)
         .body("errors", nullValue())
+        .body("data.tags", notNullValue());
+  }
+
+  @Test
+  public void should_answer_paths_with_a_trailing_slash() {
+    String token = register("trailing-slash");
+    String slug = createArticle(token, "Trailing slash");
+
+    api().get("/articles/{slug}/", slug).then().statusCode(200).body("article.slug", equalTo(slug));
+    api().get("/articles/").then().statusCode(200).body("articlesCount", notNullValue());
+    api()
+        .header("Authorization", "Token " + token)
+        .get("/tags/")
+        .then()
+        .statusCode(200)
+        .body("tags", notNullValue());
+    api()
+        .header("Authorization", "Token " + token)
+        .body(Map.of("user", Map.of("bio", "with a slash")))
+        .put("/user/")
+        .then()
+        .statusCode(200)
+        .body("user.bio", equalTo("with a slash"));
+  }
+
+  @Test
+  public void should_apply_security_rules_to_the_path_as_sent() {
+    String author = register("slash-author");
+    String other = register("slash-other");
+    String slug = createArticle(author, "Slash security");
+
+    api().get("/tags/").then().statusCode(401);
+    api().get("/user/").then().statusCode(401);
+    api()
+        .header("Authorization", "Token " + other)
+        .body(Map.of("article", Map.of("body", "changed")))
+        .put("/articles/{slug}/", slug)
+        .then()
+        .statusCode(403)
+        .body("path", equalTo("/articles/" + slug + "/"));
+  }
+
+  @Test
+  public void should_accept_graphql_requests_that_are_not_application_json() {
+    given()
+        .port(port)
+        .contentType("text/plain;charset=UTF-8")
+        .body("{\"query\": \"{ tags }\"}")
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .contentType(ContentType.JSON)
+        .body("data.tags", notNullValue());
+    given()
+        .port(port)
+        .contentType("application/graphql")
+        .body("{ tags }".getBytes(StandardCharsets.UTF_8))
+        .post("/graphql")
+        .then()
+        .statusCode(200)
+        .contentType(ContentType.JSON)
+        .body("data.tags", notNullValue());
+  }
+
+  @Test
+  public void should_reject_unreadable_graphql_requests_with_a_message() {
+    assertEquals(
+        "Invalid query - No content to map to input.",
+        given()
+            .port(port)
+            .contentType(ContentType.JSON)
+            .body("[{\"query\": \"{ tags }\"}]")
+            .post("/graphql")
+            .then()
+            .statusCode(400)
+            .contentType(ContentType.JSON)
+            .extract()
+            .asString());
+    assertTrue(
+        given()
+            .port(port)
+            .contentType("text/plain")
+            .body("{ tags }")
+            .post("/graphql")
+            .then()
+            .statusCode(400)
+            .extract()
+            .asString()
+            .matches(
+                "(?s)Invalid query - Unexpected character \\('t' \\(code 116\\)\\).*"
+                    + "\\[Source: \\(String\\)\"\\{ tags }\"; line: 1, column: \\d+\\]\\."));
+    assertEquals(
+        "Invalid GraphQL request - no request body was provided",
+        given()
+            .port(port)
+            .contentType("text/plain")
+            .post("/graphql")
+            .then()
+            .statusCode(400)
+            .extract()
+            .asString());
+    given()
+        .port(port)
+        .contentType(ContentType.JSON)
+        .accept(ContentType.HTML)
+        .body(Map.of("query", "{ tags }"))
+        .post("/graphql")
+        .then()
+        .statusCode(406);
+  }
+
+  @Test
+  public void should_keep_error_timestamp_format() {
+    api()
+        .get("/articles/no-such-article")
+        .then()
+        .statusCode(404)
+        .body(
+            "timestamp",
+            matchesPattern("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\+00:00"));
+  }
+
+  @Test
+  public void should_ignore_content_after_the_json_body() {
+    register("trailing-content");
+
+    api()
+        .body(
+            "{\"user\": {\"email\": \"trailing-content@example.com\", \"password\": \"password\"}} x")
+        .post("/users/login")
+        .then()
+        .statusCode(200)
+        .body("user.username", equalTo("trailing-content"));
+    api()
+        .body("{\"query\": \"{ tags }\"} x")
+        .post("/graphql")
+        .then()
+        .statusCode(200)
         .body("data.tags", notNullValue());
   }
 
