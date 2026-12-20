@@ -1,6 +1,7 @@
 package io.spring.api;
 
 import static io.restassured.RestAssured.given;
+import static org.hamcrest.Matchers.emptyString;
 import static org.hamcrest.Matchers.equalTo;
 
 import io.restassured.http.ContentType;
@@ -68,6 +69,44 @@ public class ApiCompatibilityTest {
         .statusCode(403)
         .body("status", equalTo(403))
         .body("error", equalTo("Forbidden"));
+  }
+
+  @Test
+  public void should_return_empty_body_for_malformed_json() {
+    api()
+        .body("{\"user\": {\"username\": ")
+        .post("/users")
+        .then()
+        .statusCode(400)
+        .body(emptyString());
+  }
+
+  @Test
+  public void should_return_empty_body_and_allow_header_for_wrong_method() {
+    String token = register("wrong-method");
+
+    api()
+        .header("Authorization", "Token " + token)
+        .patch("/articles")
+        .then()
+        .statusCode(405)
+        .header("Allow", equalTo("GET,POST"))
+        .body(emptyString());
+  }
+
+  @Test
+  public void should_return_spring_boot_error_body_for_unknown_path() {
+    String token = register("unknown-path");
+
+    api()
+        .header("Authorization", "Token " + token)
+        .get("/no-such-path")
+        .then()
+        .statusCode(404)
+        .contentType(ContentType.JSON)
+        .body("status", equalTo(404))
+        .body("error", equalTo("Not Found"))
+        .body("path", equalTo("/no-such-path"));
   }
 
   private RequestSpecification api() {
